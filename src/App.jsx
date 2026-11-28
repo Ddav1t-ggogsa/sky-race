@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { io } from 'socket.io-client'
 import {
   fetchLeaderboard,
   isSupabaseConfigured,
   submitRaceResult,
 } from './lib/supabase.js'
+import { createRoomConnection } from './lib/rooms.js'
 import './App.css'
 
 const WIDTH = 760
@@ -28,23 +28,36 @@ function createGame() {
   }
 }
 
+function getLeaderboardErrorMessage(error) {
+  const message = error instanceof Error ? error.message : String(error)
+  if (message.includes("Could not find the table 'public.race_results'")) {
+    return 'Leaderboard table is not set up yet. Multiplayer rooms still work.'
+  }
+  if (message.includes('Anonymous sign-ins are disabled')) {
+    return 'Guest sign-in is not enabled yet. Multiplayer rooms still work.'
+  }
+  return message
+}
+
 function App() {
   const canvasRef = useRef(null)
-  const socketRef = useRef(null)
+  const roomConnectionRef = useRef(null)
   const roomRef = useRef(null)
   const gameRef = useRef(createGame())
   const raceStartTimeoutRef = useRef(null)
   const [mode, setMode] = useState('ready')
   const [score, setScore] = useState(0)
   const [playerName, setPlayerName] = useState('Sky Pilot')
-  const playerNameRef = useRef(playerName)
+  const playerNameRef = useRef('Sky Pilot')
   const [roomCodeInput, setRoomCodeInput] = useState('')
   const [room, setRoom] = useState(null)
-  const [socketId, setSocketId] = useState(null)
+  const [playerId, setPlayerId] = useState(null)
   const [connectionStatus, setConnectionStatus] = useState('offline')
   const [networkMessage, setNetworkMessage] = useState('')
   const [leaderboard, setLeaderboard] = useState([])
-  const [leaderboardStatus, setLeaderboardStatus] = useState('loading')
+  const [leaderboardStatus, setLeaderboardStatus] = useState(
+    isSupabaseConfigured ? 'loading' : 'setup',
+  )
   const [leaderboardMessage, setLeaderboardMessage] = useState('')
   const [best, setBest] = useState(() => {
     try {
@@ -54,12 +67,9 @@ function App() {
     }
   })
 
-  playerNameRef.current = playerName
-
   useEffect(() => {
     let active = true
     if (!isSupabaseConfigured) {
-      setLeaderboardStatus('setup')
       return () => {
         active = false
       }
@@ -73,7 +83,7 @@ function App() {
       })
       .catch((error) => {
         if (!active) return
-        setLeaderboardMessage(error instanceof Error ? error.message : String(error))
+        setLeaderboardMessage(getLeaderboardErrorMessage(error))
         setLeaderboardStatus('error')
       })
 
@@ -104,89 +114,61 @@ function App() {
     if (game.status === 'over' && !roomRef.current) startGame()
   }
 
-  const getSocket = () => {
-    if (socketRef.current) return socketRef.current
+  const getRoomConnection = () => {
+    if (roomConnectionRef.current) return roomConnectionRef.current
 
-    const socket = io(import.meta.env.VITE_SOCKET_URL || 'http://localhost:3001', {
-      autoConnect: false,
-    })
-    socket.on('connect', () => {
-      setSocketId(socket.id)
-      setConnectionStatus('online')
-      setNetworkMessage('')
-    })
-    socket.on('disconnect', () => {
-      setSocketId(null)
-      setConnectionStatus('offline')
-      if (roomRef.current) {
-        roomRef.current = null
-        setRoom(null)
-        gameRef.current = createGame()
+    const connection = createRoomConnection({
+      onRoom: (updatedRoom) => {
+        const previousStatus = roomRef.current?.status
+        roomRef.current = updatedRoom
+        setRoom(updatedRoom)
+        if (previousStatus === 'results' && updatedRoom?.status === 'waiting') {
+          gameRef.current = { ...createGame(), status: 'waiting' }
+          setScore(0)
+          setMode('ready')
+        }
+      },
+      onStatus: setConnectionStatus,
+      onError: setNetworkMessage,
+      onRaceStart: ({ roundId, startAt }) => {
+        if (raceStartTimeoutRef.current) window.clearTimeout(raceStartTimeoutRef.current)
+        gameRef.current = { ...createGame(), status: 'ready', race: true, roundId }
         setMode('ready')
-        setNetworkMessage('Connection lost. Join or create a room to play online.')
-      }
+        raceStartTimeoutRef.current = window.setTimeout(() => {
+          startGame(true, roundId)
+        }, Math.max(0, startAt - Date.now()))
+      },
     })
-    socket.on('connect_error', () => {
-      setConnectionStatus('offline')
-      setNetworkMessage('Could not reach the game server. Is it running?')
-    })
-    socket.on('room:update', (updatedRoom) => {
-      const previousStatus = roomRef.current?.status
-      roomRef.current = updatedRoom
-      setRoom(updatedRoom)
-      if (previousStatus === 'results' && updatedRoom.status === 'waiting') {
-        gameRef.current = { ...createGame(), status: 'waiting' }
-        setScore(0)
-        setMode('ready')
-      }
-    })
-    socket.on('race:start', ({ roundId, startAt }) => {
-      if (raceStartTimeoutRef.current) window.clearTimeout(raceStartTimeoutRef.current)
-      gameRef.current = { ...createGame(), status: 'ready', race: true, roundId }
-      setMode('ready')
-      raceStartTimeoutRef.current = window.setTimeout(() => {
-        startGame(true, roundId)
-      }, Math.max(0, startAt - Date.now()))
-    })
-
-    socketRef.current = socket
-    setConnectionStatus('connecting')
-    socket.connect()
-    return socket
+    roomConnectionRef.current = connection
+    setPlayerId(connection.playerId)
+    return connection
   }
 
-  const createRoom = () => {
+  const createRoom = async () => {
     setNetworkMessage('')
-    getSocket().emit('room:create', { name: playerName }, (response) => {
-      if (!response.ok) {
-        setNetworkMessage(response.error)
-        return
-      }
-      roomRef.current = response.room
-      setRoom(response.room)
+    try {
+      await getRoomConnection().createRoom(playerName)
       gameRef.current = { ...createGame(), status: 'waiting' }
-    })
+    } catch (error) {
+      setNetworkMessage(error instanceof Error ? error.message : String(error))
+    }
   }
 
-  const joinRoom = (event) => {
+  const joinRoom = async (event) => {
     event.preventDefault()
     setNetworkMessage('')
-    getSocket().emit('room:join', {
-      name: playerName,
-      code: roomCodeInput,
-    }, (response) => {
-      if (!response.ok) {
-        setNetworkMessage(response.error)
-        return
-      }
-      roomRef.current = response.room
-      setRoom(response.room)
+    try {
+      await getRoomConnection().joinRoom(playerName, roomCodeInput)
       gameRef.current = { ...createGame(), status: 'waiting' }
-    })
+    } catch (error) {
+      setNetworkMessage(error instanceof Error ? error.message : String(error))
+    }
   }
 
-  const leaveRoom = () => {
-    socketRef.current?.emit('room:leave')
+  const leaveRoom = async () => {
+    await roomConnectionRef.current?.leaveRoom()
+    roomConnectionRef.current = null
+    setPlayerId(null)
     roomRef.current = null
     setRoom(null)
     setMode('ready')
@@ -194,23 +176,29 @@ function App() {
     gameRef.current = createGame()
   }
 
-  const changeReadyState = () => {
-    const self = room?.players.find((player) => player.id === socketRef.current?.id)
-    socketRef.current?.emit('room:ready', { ready: !self?.ready }, (response) => {
-      if (!response.ok) setNetworkMessage(response.error)
-    })
+  const changeReadyState = async () => {
+    const self = room?.players.find((player) => player.id === playerId)
+    try {
+      await roomConnectionRef.current?.setReady(!self?.ready)
+    } catch (error) {
+      setNetworkMessage(error instanceof Error ? error.message : String(error))
+    }
   }
 
-  const requestRaceStart = () => {
-    socketRef.current?.emit('room:start', (response) => {
-      if (!response.ok) setNetworkMessage(response.error)
-    })
+  const requestRaceStart = async () => {
+    try {
+      await roomConnectionRef.current?.startRace()
+    } catch (error) {
+      setNetworkMessage(error instanceof Error ? error.message : String(error))
+    }
   }
 
-  const requestRematch = () => {
-    socketRef.current?.emit('race:rematch', (response) => {
-      if (!response.ok) setNetworkMessage(response.error)
-    })
+  const requestRematch = async () => {
+    try {
+      await roomConnectionRef.current?.rematch()
+    } catch (error) {
+      setNetworkMessage(error instanceof Error ? error.message : String(error))
+    }
   }
 
   const handleOverlayAction = () => {
@@ -235,7 +223,7 @@ function App() {
 
   useEffect(() => () => {
     if (raceStartTimeoutRef.current) window.clearTimeout(raceStartTimeoutRef.current)
-    socketRef.current?.disconnect()
+    void roomConnectionRef.current?.disconnect()
   }, [])
 
   useEffect(() => {
@@ -308,8 +296,8 @@ function App() {
           setMode('over')
           if (game.race && !game.submitted) {
             game.submitted = true
-            socketRef.current?.emit('race:finish', { score: game.score }, (response) => {
-              if (!response.ok) setNetworkMessage(response.error)
+            roomConnectionRef.current?.finishRace(game.score).catch((error) => {
+              setNetworkMessage(error instanceof Error ? error.message : String(error))
             })
             submitRaceResult(
               playerNameRef.current,
@@ -324,7 +312,7 @@ function App() {
                 setLeaderboardMessage('')
               })
               .catch((error) => {
-                setLeaderboardMessage(error instanceof Error ? error.message : String(error))
+                setLeaderboardMessage(getLeaderboardErrorMessage(error))
                 setLeaderboardStatus('error')
               })
           }
@@ -344,8 +332,8 @@ function App() {
     flap()
   }
 
-  const isHost = room?.hostId === socketId
-  const self = room?.players.find((player) => player.id === socketId)
+  const isHost = room?.hostId === playerId
+  const self = room?.players.find((player) => player.id === playerId)
   const isWaiting = room?.status === 'waiting'
   const isResults = room?.status === 'results'
   const standings = room?.players
@@ -361,7 +349,7 @@ function App() {
         </a>
         <div className="connection-pill">
           <span className={`status-dot ${connectionStatus}`} />
-          {room ? `ROOM ${room.code}` : connectionStatus === 'online' ? 'SOCKET ONLINE' : 'SOLO FLIGHT'}
+          {room ? `ROOM ${room.code}` : connectionStatus === 'online' ? 'REALTIME ONLINE' : 'SOLO FLIGHT'}
         </div>
       </header>
 
@@ -461,7 +449,10 @@ function App() {
                   className="lobby-input"
                   value={playerName}
                   maxLength={18}
-                  onChange={(event) => setPlayerName(event.target.value)}
+                  onChange={(event) => {
+                    playerNameRef.current = event.target.value
+                    setPlayerName(event.target.value)
+                  }}
                   placeholder="Sky Pilot"
                 />
                 <button className="lobby-button" onClick={createRoom}>CREATE A ROOM <span>↗</span></button>

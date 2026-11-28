@@ -8,6 +8,19 @@ export const supabase = isSupabaseConfigured
   ? createClient(supabaseUrl, publishableKey)
   : null
 
+export function createRealtimeClient() {
+  if (!isSupabaseConfigured) {
+    throw new Error('Add the Supabase URL and publishable key to .env.local.')
+  }
+  return createClient(supabaseUrl, publishableKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+  })
+}
+
 function getClient() {
   if (!supabase) {
     throw new Error('Add the Supabase URL and publishable key to .env.local.')
