@@ -54,3 +54,18 @@ npm run build
 - Supabase: guest sessions and saved leaderboard results
 
 GitHub Pages only hosts the static client; it cannot run the Socket.IO server.
+
+## Deploy the multiplayer server to Render
+
+The repository includes `render.yaml` for a free Render Web Service.
+
+1. Open Render and create a new Blueprint from this GitHub repository.
+2. Select the `sky-race-server` service and approve its creation.
+3. Wait until `/health` reports `{"status":"ok"}`.
+4. Copy the public `https://...onrender.com` service URL.
+5. In GitHub, open **Settings > Secrets and variables > Actions > Variables**.
+6. Add `VITE_SOCKET_URL` with the Render URL.
+7. Run **Deploy React app to GitHub Pages** again.
+
+The blueprint sets `CLIENT_ORIGIN` to the GitHub Pages origin, so browsers
+will only need to send Socket.IO connections to the deployed server.
